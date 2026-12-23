@@ -2,6 +2,10 @@
 
 Barra flutuante para escrever no seu idioma e enviar em outro, em qualquer programa: Telegram, WhatsApp, Discord, navegador.
 
+![Barra do InputTranslator sobre uma conversa, com a tradução no balão amarelo](docs/imagens/escrever-e-enviar.png)
+
+**[Baixar a versão mais recente](https://github.com/tiagomatrixd/InputTranslator/releases/latest)** (Windows 10 e 11)
+
 1. Pressione `Alt+T` na conversa.
 2. Escreva. A tradução aparece no balão amarelo.
 3. `Enter` cola a tradução na conversa e envia.
@@ -15,6 +19,8 @@ Barra flutuante para escrever no seu idioma e enviar em outro, em qualquer progr
 | `Esc` | Fecha sem enviar |
 
 ## Traduzir uma área da tela
+
+![Área da tela selecionada, com a tradução logo abaixo](docs/imagens/traduzir-area-da-tela.png)
 
 Pressione `Alt+Shift+T` e arraste sobre o texto: imagem, vídeo pausado, jogo, PDF. O texto é lido pelo OCR do próprio Windows, no seu computador, e só o texto vai para o tradutor.
 
@@ -31,6 +37,10 @@ Os serviços são tentados nesta ordem, sem chave de API:
 O pacote offline é opcional (cerca de 135 MB para português e inglês; ucraniano, polonês e indonésio ainda não têm): baixe em **Configurações > Tradução sem internet**. Google e Microsoft são usados por endereços não oficiais, que podem mudar ou limitar o acesso; por isso vale instalar o pacote offline.
 
 Se nada responder, o app avisa e não envia nada.
+
+## Configurações
+
+<img src="docs/imagens/configuracoes.png" width="420" alt="Janela de configurações: atalhos, envio, tradução sem internet e sistema">
 
 ## Problemas
 
