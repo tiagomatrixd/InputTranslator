@@ -1,0 +1,178 @@
+"""Procura versões novas nas releases do GitHub, baixa e confere o instalador."""
+import hashlib
+import logging
+import os
+import re
+import shutil
+import sys
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+
+import requests
+from PyQt6.QtCore import QObject, pyqtSignal
+
+from src.config import LOCAL_DIR
+from src.version import VERSION
+
+log = logging.getLogger(__name__)
+
+REPO = "tiagomatrixd/InputTranslator"
+API_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
+ASSET = "InputTranslator-Setup.exe"
+FOLDER = LOCAL_DIR / "updates"
+_MAX_SIZE = 500 * 1024 * 1024
+
+
+class UpdateError(RuntimeError):
+    """Mensagem pronta para mostrar ao usuário."""
+
+
+class UpdateCancelled(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Release:
+    version: str
+    page: str
+    url: str
+    size: int
+    sha256: str
+
+
+def parse_version(text: str) -> tuple[int, int, int]:
+    match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", text.strip())
+    if not match:
+        raise ValueError(f"versão inválida: {text!r}")
+    return tuple(int(n) for n in match.groups())
+
+
+def find_update(current: str = VERSION) -> Release | None:
+    """A release mais recente, se for mais nova que `current` e puder ser conferida."""
+    r = requests.get(API_URL, timeout=(5, 10), headers={"Accept": "application/vnd.github+json"})
+    r.raise_for_status()
+    data = r.json()
+    if parse_version(data["tag_name"]) <= parse_version(current):
+        return None
+    version = data["tag_name"].lstrip("v")
+    prefix = f"https://github.com/{REPO}/releases/"
+    for asset in data["assets"]:
+        algorithm, _, digest = (asset.get("digest") or "").partition(":")
+        if (asset["name"] == ASSET and algorithm == "sha256" and re.fullmatch(r"[0-9a-f]{64}", digest)
+                and asset["browser_download_url"].startswith(prefix + "download/")
+                and 0 < asset["size"] <= _MAX_SIZE):
+            return Release(version, f"{prefix}tag/{data['tag_name']}",
+                           asset["browser_download_url"], asset["size"], digest)
+    log.warning("A versão %s não tem um instalador que possa ser conferido", version)
+    return None
+
+
+def download(release: Release, progress=lambda pct: None, cancelled=lambda: False,
+             folder: Path = FOLDER) -> Path:
+    """Baixa o instalador e devolve o caminho só se tamanho e SHA-256 conferirem."""
+    folder.mkdir(parents=True, exist_ok=True)
+    if shutil.disk_usage(folder).free < release.size * 6:  # instalador + arquivos instalados
+        raise UpdateError(f"Pouco espaço em disco. Libere {release.size * 6 // 1_000_000} MB e tente de novo.")
+    partial, final = folder / "download.tmp", folder / ASSET
+    try:
+        done, digest = 0, hashlib.sha256()
+        with requests.get(release.url, stream=True, timeout=(5, 30)) as r, open(partial, "wb") as f:
+            r.raise_for_status()
+            for chunk in r.iter_content(256 * 1024):
+                if cancelled():
+                    raise UpdateCancelled
+                done += len(chunk)
+                if done > release.size:
+                    break
+                digest.update(chunk)
+                f.write(chunk)
+                progress(done * 100 // release.size)
+        if done != release.size or digest.hexdigest() != release.sha256:
+            log.error("Instalador da versão %s recusado: conteúdo diferente do esperado", release.version)
+            raise UpdateError("O arquivo baixado não passou na verificação. Nada foi instalado.")
+        os.replace(partial, final)
+        return final
+    finally:
+        partial.unlink(missing_ok=True)
+
+
+def can_install() -> bool:
+    return bool(getattr(sys, "frozen", False))
+
+
+def install(path: Path):
+    """Abre o instalador. É ele quem fecha o app, já com a permissão concedida:
+    se ela for negada, a versão atual continua aberta."""
+    log.info("Abrindo o instalador da atualização")
+    os.startfile(path, arguments="/SILENT /SUPPRESSMSGBOXES /NORESTART")
+
+
+def clean():
+    shutil.rmtree(FOLDER, ignore_errors=True)
+
+
+class Updater(QObject):
+    """Faz a rede em segundo plano e responde por sinais."""
+    found = pyqtSignal(object)      # Release
+    up_to_date = pyqtSignal()
+    check_failed = pyqtSignal()
+    progress = pyqtSignal(int)
+    ready = pyqtSignal(object)      # Path
+    download_failed = pyqtSignal(str)
+    cancelled = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._checking = False
+        self._cancel = None
+
+    @property
+    def downloading(self) -> bool:
+        return self._cancel is not None
+
+    def check(self):
+        if not self._checking:
+            self._checking = True
+            threading.Thread(target=self._check, daemon=True, name="atualizacao").start()
+
+    def _check(self):
+        try:
+            release = find_update()
+        except Exception as e:
+            log.warning("Não foi possível procurar atualizações: %s", type(e).__name__)
+            self._checking = False
+            self.check_failed.emit()
+            return
+        self._checking = False
+        if release:
+            self.found.emit(release)
+        else:
+            self.up_to_date.emit()
+
+    def download(self, release: Release):
+        if not self.downloading:
+            self._cancel = threading.Event()
+            threading.Thread(target=self._download, args=(release, self._cancel), daemon=True,
+                             name="atualizacao").start()
+
+    def cancel(self):
+        if self._cancel:
+            self._cancel.set()
+
+    def _download(self, release, cancel):
+        try:
+            path = download(release, self.progress.emit, cancel.is_set)
+        except UpdateCancelled:
+            self._cancel = None
+            self.cancelled.emit()
+        except UpdateError as e:
+            self._cancel = None
+            self.download_failed.emit(str(e))
+        except Exception as e:
+            log.warning("Falha ao baixar a atualização: %s", type(e).__name__)
+            self._cancel = None
+            self.download_failed.emit("O download falhou. Verifique a internet e tente de novo.")
+        else:
+            self._cancel = None
+            self.ready.emit(path)

@@ -38,6 +38,14 @@ O pacote offline é opcional (cerca de 135 MB para português e inglês; ucrania
 
 Se nada responder, o app avisa e não envia nada.
 
+## Atualizações
+
+<img src="docs/imagens/atualizacao.png" width="420" alt="Aviso de versão nova com o botão Atualizar agora">
+
+O app procura versões novas uma vez por dia e avisa pela bandeja. Nada é instalado sem você clicar em **Atualizar agora**, e o instalador só é aberto se o SHA-256 conferir com o publicado no GitHub.
+
+Para procurar na hora, use o menu da bandeja. Para não receber avisos, desmarque a opção em Configurações.
+
 ## Configurações
 
 <img src="docs/imagens/configuracoes.png" width="420" alt="Janela de configurações: atalhos, envio, tradução sem internet e sistema">

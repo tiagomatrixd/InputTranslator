@@ -1,7 +1,7 @@
 ﻿; Script de Instalacao Profissional Inno Setup para o InputTranslator
 
 #define MyAppName "InputTranslator"
-#define MyAppVersion "2.0.0"
+#define MyAppVersion "2.1.0"
 #define MyAppPublisher "InputTranslator"
 #define MyAppExeName "InputTranslator.exe"
 
@@ -54,6 +54,8 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+; Atualizacao pelo proprio app (silenciosa): abre a versao nova sem privilegio de administrador
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait runasoriginaluser; Check: WizardSilent
 
 [Code]
 { O app vive na bandeja e a v1 pode estar travada: encerra antes de copiar os arquivos. }

@@ -12,6 +12,7 @@ from src.core.hotkey import HotkeyError, format_hotkey, parse_hotkey
 from src.core.offline import DownloadCancelled, OfflineEngine, OfflineUnavailable
 from src.core.offline_models import MODELS
 from src.ui.theme import set_property
+from src.version import VERSION
 
 log = logging.getLogger(__name__)
 
@@ -150,6 +151,9 @@ class SettingsDialog(QDialog):
         layout.addWidget(self._label("Sistema", "Section"))
         self.startup = QCheckBox("Abrir junto com o Windows", self)
         layout.addWidget(self.startup)
+        self.updates = QCheckBox("Avisar quando houver uma versão nova", self)
+        layout.addWidget(self.updates)
+        layout.addWidget(self._label(f"Versão instalada: {VERSION}", "Hint"))
         layout.addSpacing(18)
 
         cancel = QPushButton("Cancelar", self)
@@ -179,6 +183,7 @@ class SettingsDialog(QDialog):
         self.auto_send.setChecked(config.get("auto_send"))
         self.delay.setValue(config.get("paste_delay_ms"))
         self.startup.setChecked(startup.is_enabled())
+        self.updates.setChecked(config.get("check_updates"))
         if not self._cancel:
             self._refresh_offline()
 
@@ -263,5 +268,6 @@ class SettingsDialog(QDialog):
             "auto_send": self.auto_send.isChecked(),
             "paste_delay_ms": self.delay.value(),
             "start_with_windows": startup.is_enabled(),
+            "check_updates": self.updates.isChecked(),
         })
         self.accept()

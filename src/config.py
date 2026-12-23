@@ -15,6 +15,7 @@ DEFAULT_CONFIG = {
     "auto_send": True,
     "paste_delay_ms": 100,
     "start_with_windows": False,
+    "check_updates": True,
     "window_width": 620,
 }
 
