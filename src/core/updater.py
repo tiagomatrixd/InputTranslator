@@ -128,8 +128,12 @@ def install(path: Path, sha256: str):
     se ela for negada, a versão atual continua aberta."""
     global _locked
     _locked = _lock_and_verify(path, sha256)
+    # Caminho real do arquivo conferido: uma junção de pasta no caminho original
+    # poderia ser redirecionada para outro instalador.
+    real = win32file.GetFinalPathNameByHandle(_locked, 0)
+    real = "\\\\" + real[8:] if real.startswith("\\\\?\\UNC\\") else real.removeprefix("\\\\?\\")
     log.info("Abrindo o instalador da atualização")
-    os.startfile(path, arguments="/SILENT /SUPPRESSMSGBOXES /NORESTART")
+    os.startfile(real, arguments="/SILENT /SUPPRESSMSGBOXES /NORESTART")
 
 
 def clean():

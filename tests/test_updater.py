@@ -1,3 +1,4 @@
+import _winapi
 import hashlib
 import re
 from pathlib import Path
@@ -131,5 +132,26 @@ def test_installer_is_rechecked_and_locked_before_opening(monkeypatch, tmp_path)
     assert opened == []
     path.write_bytes(DATA)
     updater.install(path, RELEASE.sha256)
-    assert opened == [path]
+    assert [Path(p) for p in opened] == [path.resolve()]
+    updater._locked.Close()
+
+
+def test_redirected_folder_cannot_swap_installer(monkeypatch, tmp_path):
+    real, fake, link = (tmp_path / n for n in ("real", "falso", "atalho"))
+    for folder, content in ((real, DATA), (fake, b"falso")):
+        folder.mkdir()
+        (folder / updater.ASSET).write_bytes(content)
+    _winapi.CreateJunction(str(real), str(link))
+    opened = []
+
+    def launch(p, arguments):
+        link.rmdir()  # remove só a junção
+        _winapi.CreateJunction(str(fake), str(link))
+        with pytest.raises(PermissionError):
+            real.rename(tmp_path / "outro")
+        opened.append(Path(p).read_bytes())
+
+    monkeypatch.setattr(updater.os, "startfile", launch)
+    updater.install(link / updater.ASSET, RELEASE.sha256)
+    assert opened == [DATA]
     updater._locked.Close()
