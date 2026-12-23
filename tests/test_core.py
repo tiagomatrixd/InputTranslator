@@ -11,6 +11,7 @@ from src.config import DEFAULT_CONFIG, ConfigManager
 from src.core.engines import EngineError
 from src.core.hotkey import HotkeyError, HotkeyListener, parse_hotkey
 from src.core.offline import OfflineEngine, OfflineUnavailable, _chunks, route
+from src.core.offline_models import MODELS
 from src.core.translator import TranslationFailed, TranslatorService
 
 
@@ -66,7 +67,7 @@ def test_offline_route():
 def test_low_disk_space_is_reported_before_download(tmp_path, monkeypatch):
     monkeypatch.setattr("shutil.disk_usage", lambda p: type("U", (), {"free": 1}))
     with pytest.raises(OfflineUnavailable, match="espaço"):
-        OfflineEngine(tmp_path)._download("https://x.invalid", ("pt", "en"), None, None)
+        OfflineEngine(tmp_path)._download(("pt", "en"), None, None)
 
 
 def test_hotkey_parsing():
@@ -171,3 +172,18 @@ def test_second_launch_waits_for_starting_instance(app, tmp_path):
     assert second._ping() is False
     assert time.monotonic() - start >= 0.7
     first.release()
+
+
+@pytest.mark.parametrize("payload", [b"adulterado", b"x" * 500_000])
+def test_tampered_package_is_never_installed(tmp_path, monkeypatch, payload):
+    class Response:
+        def __enter__(self): return self
+        def __exit__(self, *_): pass
+        def raise_for_status(self): pass
+        def iter_content(self, _size): return [payload]
+    monkeypatch.setattr(requests, "get", lambda *a, **k: Response())
+    monkeypatch.setitem(MODELS, ("pt", "en"), ("https://x.invalid", "0" * 64, 10))
+    engine = OfflineEngine(tmp_path)
+    with pytest.raises(OfflineUnavailable, match="verificação"):
+        engine.install("pt", "en")
+    assert list(tmp_path.iterdir()) == []

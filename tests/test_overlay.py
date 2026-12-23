@@ -110,3 +110,16 @@ def test_target_follows_focused_window(setup, wait_for, monkeypatch):
     o, _, _ = setup
     monkeypatch.setattr(TextInjector, "get_paste_target", classmethod(lambda cls: 42))
     assert wait_for(lambda: o.target_hwnd == 42)
+
+
+def test_queued_send_keeps_window_from_enter(setup, wait_for, monkeypatch):
+    """Trocar de janela enquanto a tradução carrega não pode mudar o destino."""
+    o, service, sent = setup
+    focused = []
+    monkeypatch.setattr(TextInjector, "focus", staticmethod(lambda h: focused.append(h) or True))
+    service.delay = 0.5
+    o.input.setPlainText("oi")
+    o.send()
+    monkeypatch.setattr(TextInjector, "get_paste_target", classmethod(lambda cls: 99))
+    assert wait_for(lambda: sent)
+    assert focused == [1]

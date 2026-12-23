@@ -1,4 +1,5 @@
 """Tradução local com CTranslate2 e os modelos abertos do projeto Argos Translate."""
+import hashlib
 import logging
 import re
 import shutil
@@ -10,16 +11,14 @@ from pathlib import Path
 import requests
 
 from src.config import LOCAL_DIR
+from src.core.offline_models import MODELS
 
 log = logging.getLogger(__name__)
 
-INDEX_URL = "https://raw.githubusercontent.com/argosopentech/argospm-index/main/index.json"
 _CODES = {"zh-CN": "zh"}
 # config.json é opcional: modelos mais antigos não o incluem.
 _MODEL_FILES = ("sentencepiece.model", "model/model.bin")
-# Só existem no formato BPE, que não é suportado aqui.
-_UNSUPPORTED = {("es", "en"), ("uk", "en"), ("id", "en"), ("en", "pl"), ("en", "id")}
-_SPACE_NEEDED = 250 * 1024 * 1024  # compactado + extraído, com folga
+_MAX_EXTRACTED = 400 * 1024 * 1024
 _MAX_TOKENS = 150  # acima disso o modelo corta o resultado
 _SENTENCES = re.compile(r"(?<=[.!?…])\s+|(?<=[。！？])")
 
@@ -74,7 +73,7 @@ class OfflineEngine:
         return [p for p in route(source, target) if not (self._path(p) / "model" / "model.bin").exists()]
 
     def is_supported(self, source: str, target: str) -> bool:
-        return not _UNSUPPORTED & set(route(source, target))
+        return all(pair in MODELS for pair in route(source, target))
 
     def is_ready(self, source: str, target: str) -> bool:
         return not self.missing(source, target)
@@ -115,42 +114,43 @@ class OfflineEngine:
         )
 
     def install(self, source: str, target: str, progress=lambda pct: None, cancelled=lambda: False):
-        """Baixa os modelos que faltam (cerca de 65 MB cada)."""
+        """Baixa os modelos que faltam."""
         missing = self.missing(source, target)
         if not missing:
             return
         if not self.is_supported(source, target):
             raise OfflineUnavailable("Não há pacote offline para esse par de idiomas.")
-        r = requests.get(INDEX_URL, timeout=15)
-        r.raise_for_status()
-        links = {(p["from_code"], p["to_code"]): p["links"] for p in r.json()}
-        for pair in missing:
-            if pair not in links:
-                raise OfflineUnavailable("Não há pacote offline para esse par de idiomas.")
         for i, pair in enumerate(missing):
-            url = next((u for u in links[pair] if u.startswith("https://")), None)
-            if not url:
-                raise OfflineUnavailable("Não há pacote offline para esse par de idiomas.")
-            self._download(url, pair, lambda f, i=i: progress(int((i + f) * 100 / len(missing))), cancelled)
+            self._download(pair, lambda f, i=i: progress(int((i + f) * 100 / len(missing))), cancelled)
 
-    def _download(self, url, pair, progress, cancelled):
+    def _download(self, pair, progress, cancelled):
+        url, sha256, size = MODELS[pair]
         self.folder.mkdir(parents=True, exist_ok=True)
-        if shutil.disk_usage(self.folder).free < _SPACE_NEEDED:
-            raise OfflineUnavailable("Pouco espaço em disco. Libere pelo menos 250 MB e tente de novo.")
+        needed = size * 3  # compactado + extraído, com folga
+        if shutil.disk_usage(self.folder).free < needed:
+            raise OfflineUnavailable(
+                f"Pouco espaço em disco. Libere pelo menos {needed // 1_000_000} MB e tente de novo.")
         with tempfile.TemporaryDirectory(dir=self.folder) as tmp:
             archive = Path(tmp) / "model.zip"
             with requests.get(url, stream=True, timeout=(5, 30)) as r, open(archive, "wb") as f:
                 r.raise_for_status()
-                total, done = int(r.headers.get("Content-Length", 0)), 0
+                done, digest = 0, hashlib.sha256()
                 for chunk in r.iter_content(256 * 1024):
                     if cancelled():
                         raise DownloadCancelled
-                    f.write(chunk)
                     done += len(chunk)
-                    if total:
-                        progress(min(done / total, 1))
+                    if done > size:
+                        break
+                    digest.update(chunk)
+                    f.write(chunk)
+                    progress(done / size)
+            if done != size or digest.hexdigest() != sha256:
+                log.error("Pacote %s_%s recusado: conteúdo diferente do esperado", *pair)
+                raise OfflineUnavailable("O pacote baixado não passou na verificação. Tente de novo.")
             staging = Path(tmp) / "out"
             with zipfile.ZipFile(archive) as z:
+                if sum(i.file_size for i in z.infolist()) > _MAX_EXTRACTED:
+                    raise OfflineUnavailable("O pacote baixado é grande demais.")
                 # Extrai só os arquivos conhecidos, com destino fixo.
                 for name in z.namelist():
                     relative = name.partition("/")[2]

@@ -28,7 +28,7 @@ Os serviços são tentados nesta ordem, sem chave de API:
 2. **Microsoft** (Bing)
 3. **Offline**, com [CTranslate2](https://github.com/OpenNMT/CTranslate2) e os modelos do [Argos Translate](https://github.com/argosopentech/argos-translate)
 
-O pacote offline é opcional (cerca de 130 MB por par de idiomas; ucraniano, polonês e indonésio ainda não têm): baixe em **Configurações > Tradução sem internet**. Google e Microsoft são usados por endereços não oficiais, que podem mudar ou limitar o acesso; por isso vale instalar o pacote offline.
+O pacote offline é opcional (cerca de 135 MB para português e inglês; ucraniano, polonês e indonésio ainda não têm): baixe em **Configurações > Tradução sem internet**. Google e Microsoft são usados por endereços não oficiais, que podem mudar ou limitar o acesso; por isso vale instalar o pacote offline.
 
 Se nada responder, o app avisa e não envia nada.
 

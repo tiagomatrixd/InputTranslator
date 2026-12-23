@@ -10,6 +10,7 @@ from src.config import SUPPORTED_LANGUAGES, config
 from src.core import startup
 from src.core.hotkey import HotkeyError, format_hotkey, parse_hotkey
 from src.core.offline import DownloadCancelled, OfflineEngine, OfflineUnavailable
+from src.core.offline_models import MODELS
 from src.ui.theme import set_property
 
 log = logging.getLogger(__name__)
@@ -210,7 +211,7 @@ class SettingsDialog(QDialog):
             return
         missing = self._missing()
         self.offline_btn.setVisible(bool(missing))
-        self.offline_btn.setText(f"Baixar pacote ({len(missing) * 65} MB)")
+        self.offline_btn.setText(f"Baixar pacote ({sum(MODELS[p][2] for p in missing) // 1_000_000} MB)")
         self._set_hint(
             self.offline_hint,
             f"{a} e {b}: usado quando os serviços online falham." if missing

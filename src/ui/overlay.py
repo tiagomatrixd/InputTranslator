@@ -192,8 +192,13 @@ class TranslatorOverlay(QWidget):
             combo.blockSignals(False)
         self._on_language_changed()
 
-    def _on_text_changed(self):
+    def _cancel_queued_send(self):
         self._send_when_ready = False
+        if self.isVisible():
+            self._tracker.start()
+
+    def _on_text_changed(self):
+        self._cancel_queued_send()
         self.runner.cancel()
         self._pending_key = None
         self._show_retry(False)
@@ -232,7 +237,7 @@ class TranslatorOverlay(QWidget):
                 note = f"{language} detectado"
         if result.guessed:
             # Origem suposta: exige um segundo Enter, depois de a pessoa conferir.
-            self._send_when_ready = False
+            self._cancel_queued_send()
             note = f"Sem internet, supondo {SUPPORTED_LANGUAGES.get(result.detected, result.detected)}. Confira."
         self._set_status(note)
         self._fit_window()
@@ -241,7 +246,7 @@ class TranslatorOverlay(QWidget):
 
     def _on_failed(self):
         self._pending_key = None
-        self._send_when_ready = False
+        self._cancel_queued_send()
         self._set_status("Não foi possível traduzir. Nada foi enviado.", error=True)
         self.bubble.hide()
         self._show_retry(True)
@@ -290,6 +295,7 @@ class TranslatorOverlay(QWidget):
             self._deliver()
         else:
             self._send_when_ready = True
+            self._tracker.stop()  # o destino é a janela do momento do Enter
             self._translate()
             self._set_status("Traduzindo… envia em seguida" if self.auto_send.isChecked()
                              else "Traduzindo… cola em seguida")
