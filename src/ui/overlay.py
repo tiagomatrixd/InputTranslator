@@ -1,426 +1,376 @@
-import sys
+import logging
+
+from PyQt6.QtCore import QPoint, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QCursor, QGuiApplication, QKeyEvent
 from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QComboBox, QTextEdit, 
-    QLabel, QPushButton, QCheckBox, QFrame, QGraphicsDropShadowEffect,
-    QApplication, QMenu
+    QCheckBox, QComboBox, QHBoxLayout, QLabel, QPushButton, QTextEdit, QVBoxLayout, QWidget,
 )
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QPoint
-from PyQt6.QtGui import QColor, QFont, QKeyEvent
 
-try:
-    from src.config import config, SUPPORTED_LANGUAGES
-    from src.core.translator import TranslationWorker
-    from src.core.injector import TextInjector
-    from src.ui.theme import THEME_STYLESHEET
-except ImportError:
-    from config import config, SUPPORTED_LANGUAGES
-    from core.translator import TranslationWorker
-    from core.injector import TextInjector
-    from ui.theme import THEME_STYLESHEET
+from src.config import SUPPORTED_LANGUAGES, config
+from src.core.injector import TextInjector
+from src.core.translator import Translation, TranslationRunner, TranslatorService
+from src.ui import theme
 
-class CustomInputEdit(QTextEdit):
+log = logging.getLogger(__name__)
+
+DEBOUNCE_MS = 300
+
+
+class AutoHeightEdit(QTextEdit):
+    """Campo que cresce com o texto até um limite e depois rola."""
+
+    def __init__(self, name: str, min_height: int, max_height: int, padding: int, parent=None):
+        super().__init__(parent)
+        self.setObjectName(name)
+        self.setAcceptRichText(False)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._limits = min_height, max_height, padding
+        self.document().documentLayout().documentSizeChanged.connect(self._fit)
+        self.setFixedHeight(min_height)
+
+    def _fit(self, *_):
+        low, high, padding = self._limits
+        wanted = int(self.document().size().height()) + padding
+        self.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded if wanted > high else Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        height = min(max(wanted, low), high)
+        if height != self.height():
+            self.setFixedHeight(height)
+
+
+class MessageInput(AutoHeightEdit):
     send_requested = pyqtSignal()
-    cancel_requested = pyqtSignal()
 
     def keyPressEvent(self, event: QKeyEvent):
-        # Enter sem Shift/Ctrl envia
-        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-            if not (event.modifiers() & (Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.ControlModifier)):
-                event.accept()
-                self.send_requested.emit()
-                return
-            else:
-                # Permite quebra de linha com Shift+Enter
-                super().keyPressEvent(event)
-                return
-
-        # Esc fecha
-        if event.key() == Qt.Key.Key_Escape:
+        newline = Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.ControlModifier
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not event.modifiers() & newline:
             event.accept()
-            self.cancel_requested.emit()
+            if not event.isAutoRepeat():
+                self.send_requested.emit()
             return
-
         super().keyPressEvent(event)
 
 
 class TranslatorOverlay(QWidget):
     open_settings_requested = pyqtSignal()
-    quit_requested = pyqtSignal()
+    paste_failed = pyqtSignal()
+    capture_requested = pyqtSignal()
 
-    def __init__(self):
+    def __init__(self, service: TranslatorService):
         super().__init__()
-        self.target_hwnd = None
-        self.drag_position = QPoint()
-        self.is_dragging = False
+        self.target_hwnd = 0
+        self._drag_from = None
+        self._result = None       # Translation do pedido atual
+        self._result_key = None   # (texto, origem, destino) a que o resultado pertence
+        self._pending_key = None
+        self._send_when_ready = False
 
-        self.translation_worker = None
-        self.debounce_timer = QTimer(self)
-        self.debounce_timer.setSingleShot(True)
-        self.debounce_timer.setInterval(250)
-        self.debounce_timer.timeout.connect(self._start_translation)
+        self.runner = TranslationRunner(service, self)
+        self.runner.succeeded.connect(self._on_translated)
+        self.runner.failed.connect(self._on_failed)
+        self._debounce = QTimer(self, singleShot=True, interval=DEBOUNCE_MS)
+        self._debounce.timeout.connect(self._translate)
 
-        self.last_translated_text = ""
-        self.last_detected_lang = ""
+        # Se a pessoa trocar de conversa com a barra aberta, o destino acompanha.
+        self._tracker = QTimer(self, interval=150)
+        self._tracker.timeout.connect(self._track_target)
 
-        self._init_window()
-        self._init_ui()
-
-    def _init_window(self):
+        self.setObjectName("Overlay")
+        self.setWindowTitle("InputTranslator")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
         self.setWindowFlags(
-            Qt.WindowType.FramelessWindowHint |
-            Qt.WindowType.WindowStaysOnTopHint |
-            Qt.WindowType.Tool
-        )
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setStyleSheet(THEME_STYLESHEET)
-        self.resize(config.get("window_width", 620), config.get("window_height", 280))
+            Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool)
+        self.setFixedWidth(config.get("window_width"))
+        self._build()
 
-    def _init_ui(self):
-        main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(15, 15, 15, 15)
+    # ---- construção -------------------------------------------------------
+    def _build(self):
+        self.source_combo = self._combo("Idioma em que você escreve", True, config.get("source_lang"))
+        self.target_combo = self._combo("Idioma da mensagem enviada", False, config.get("target_lang"))
+        self.swap_btn = self._icon_button(theme.ICON_SWAP, "Inverter idiomas", self._swap_languages)
+        capture_btn = self._icon_button(
+            theme.ICON_CAPTURE, "Traduzir uma área da tela", self.capture_requested.emit)
+        settings_btn = self._icon_button(
+            theme.ICON_SETTINGS, "Configurações", self.open_settings_requested.emit)
+        close_btn = self._icon_button(theme.ICON_CLOSE, "Fechar (Esc)", self.hide_overlay)
 
-        # Container Central com Borda Arredondada
-        self.central_widget = QWidget(self)
-        self.central_widget.setObjectName("CentralWidget")
-        
-        # Sombra externa suave
-        shadow = QGraphicsDropShadowEffect(self)
-        shadow.setBlurRadius(24)
-        shadow.setColor(QColor(0, 0, 0, 180))
-        shadow.setOffset(0, 8)
-        self.central_widget.setGraphicsEffect(shadow)
+        header = QHBoxLayout()
+        header.setSpacing(4)
+        for w in (self.source_combo, self.swap_btn, self.target_combo):
+            header.addWidget(w)
+        header.addStretch()
+        header.addWidget(capture_btn)
+        header.addWidget(settings_btn)
+        header.addWidget(close_btn)
 
-        central_layout = QVBoxLayout(self.central_widget)
-        central_layout.setContentsMargins(16, 14, 16, 14)
-        central_layout.setSpacing(10)
+        self.input = MessageInput("Input", 44, 190, 10, self)
+        self.input.setPlaceholderText("Escreva sua mensagem")
+        self.input.setAccessibleName("Mensagem a traduzir")
+        self.input.setTabChangesFocus(True)
+        self.input.textChanged.connect(self._on_text_changed)
+        self.input.send_requested.connect(self.send)
 
-        # 1. Barra de Cabeçalho (Idiomas + Ações)
-        header_frame = QFrame(self.central_widget)
-        header_frame.setObjectName("HeaderBar")
-        header_layout = QHBoxLayout(header_frame)
-        header_layout.setContentsMargins(0, 0, 0, 0)
-        header_layout.setSpacing(8)
+        self.bubble = AutoHeightEdit("Bubble", 42, 210, 18, self)
+        self.bubble.setReadOnly(True)
+        self.bubble.setAccessibleName("Tradução")
+        self.bubble.setFocusPolicy(Qt.FocusPolicy.ClickFocus)  # no teclado, use Copiar
+        self.bubble.hide()
 
-        # Ícone e Título
-        title_label = QLabel("🌐 Tradutor", header_frame)
-        title_label.setStyleSheet("color: #e2e8f0; font-size: 13px; font-weight: bold;")
-        header_layout.addWidget(title_label)
+        self.status = QLabel(self)
+        self.status.setObjectName("Status")
+        self.retry_btn = QPushButton("Tentar de novo", self)
+        self.retry_btn.setObjectName("Primary")
+        self.retry_btn.clicked.connect(self._translate)
+        self.auto_send = QCheckBox("Enviar após colar", self)
+        self.auto_send.setChecked(config.get("auto_send"))
+        self.auto_send.toggled.connect(self._on_auto_send)
+        self.copy_btn = QPushButton("Copiar", self)
+        self.copy_btn.clicked.connect(self._copy)
+        self.send_btn = QPushButton(self)
+        self.send_btn.setObjectName("Primary")
+        self.send_btn.clicked.connect(self.send)
 
-        header_layout.addSpacing(6)
+        footer = QHBoxLayout()
+        footer.setSpacing(8)
+        footer.addWidget(self.status, 1)
+        for w in (self.retry_btn, self.auto_send, self.copy_btn, self.send_btn):
+            footer.addWidget(w)
 
-        # Seletor Idioma Origem
-        self.source_combo = QComboBox(header_frame)
-        for code, name in SUPPORTED_LANGUAGES.items():
-            self.source_combo.addItem(name, code)
-        self._set_combo_value(self.source_combo, config.get("source_lang", "auto"))
-        self.source_combo.currentIndexChanged.connect(self._on_language_changed)
-        header_layout.addWidget(self.source_combo)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 12, 16, 14)
+        layout.setSpacing(10)
+        layout.addLayout(header)
+        layout.addWidget(self.input)
+        layout.addWidget(self.bubble)
+        layout.addLayout(footer)
+        self._on_auto_send(self.auto_send.isChecked())
+        self._reset_result()
 
-        # Botão de Troca (Swap)
-        self.swap_btn = QPushButton("⇄", header_frame)
-        self.swap_btn.setObjectName("SwapButton")
-        self.swap_btn.setToolTip("Inverter idiomas")
-        self.swap_btn.setFixedWidth(34)
-        self.swap_btn.clicked.connect(self._swap_languages)
-        header_layout.addWidget(self.swap_btn)
+    def _combo(self, name: str, with_auto: bool, value: str) -> QComboBox:
+        combo = QComboBox(self)
+        for code, label in SUPPORTED_LANGUAGES.items():
+            if with_auto or code != "auto":
+                combo.addItem(label, code)
+        combo.setCurrentIndex(max(combo.findData(value), 0))
+        combo.setAccessibleName(name)
+        combo.setToolTip(name)
+        combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        combo.currentIndexChanged.connect(self._on_language_changed)
+        return combo
 
-        # Seletor Idioma Destino
-        self.target_combo = QComboBox(header_frame)
-        for code, name in SUPPORTED_LANGUAGES.items():
-            if code != "auto":
-                self.target_combo.addItem(name, code)
-        self._set_combo_value(self.target_combo, config.get("target_lang", "en"))
-        self.target_combo.currentIndexChanged.connect(self._on_language_changed)
-        header_layout.addWidget(self.target_combo)
+    def _icon_button(self, glyph: str, name: str, slot) -> QPushButton:
+        button = QPushButton(glyph, self)
+        button.setObjectName("Icon")
+        # A família definida no QSS global venceria um setFont comum.
+        button.setStyleSheet(theme.ICON_QSS)
+        button.setFixedSize(32, 32)
+        button.setToolTip(name)
+        button.setAccessibleName(name)
+        button.clicked.connect(lambda: slot())
+        return button
 
-        header_layout.addStretch()
-
-        # Botão Configurações
-        settings_btn = QPushButton("⚙", header_frame)
-        settings_btn.setObjectName("GhostButton")
-        settings_btn.setToolTip("Configurações")
-        settings_btn.setFixedWidth(28)
-        settings_btn.clicked.connect(self.open_settings_requested.emit)
-        header_layout.addWidget(settings_btn)
-
-        # Botão Fechar
-        close_btn = QPushButton("✕", header_frame)
-        close_btn.setObjectName("GhostButton")
-        close_btn.setToolTip("Fechar (Esc)")
-        close_btn.setFixedWidth(28)
-        close_btn.clicked.connect(self.hide_overlay)
-        header_layout.addWidget(close_btn)
-
-        central_layout.addWidget(header_frame)
-
-        # 2. Campo de Entrada de Texto
-        self.input_text = CustomInputEdit(self.central_widget)
-        self.input_text.setObjectName("InputText")
-        self.input_text.setPlaceholderText("Digite sua mensagem aqui... (Enter para enviar)")
-        self.input_text.setFixedHeight(68)
-        self.input_text.textChanged.connect(self._on_text_changed)
-        self.input_text.send_requested.connect(self.send_translation)
-        self.input_text.cancel_requested.connect(self.hide_overlay)
-        central_layout.addWidget(self.input_text)
-
-        # 3. Card de Tradução em Tempo Real
-        self.result_card = QFrame(self.central_widget)
-        self.result_card.setObjectName("ResultCard")
-        result_layout = QVBoxLayout(self.result_card)
-        result_layout.setContentsMargins(10, 8, 10, 8)
-        result_layout.setSpacing(4)
-
-        result_header = QHBoxLayout()
-        result_header.setContentsMargins(0, 0, 0, 0)
-        self.result_title = QLabel("Tradução:", self.result_card)
-        self.result_title.setStyleSheet("color: #64748b; font-size: 11px; font-weight: 600;")
-        result_header.addWidget(self.result_title)
-
-        self.detected_badge = QLabel("", self.result_card)
-        self.detected_badge.setObjectName("DetectedBadge")
-        self.detected_badge.hide()
-        result_header.addWidget(self.detected_badge)
-
-        result_header.addStretch()
-
-        self.status_label = QLabel("", self.result_card)
-        self.status_label.setObjectName("StatusLabel")
-        result_header.addWidget(self.status_label)
-
-        result_layout.addLayout(result_header)
-
-        self.result_label = QLabel("", self.result_card)
-        self.result_label.setObjectName("ResultLabel")
-        self.result_label.setWordWrap(True)
-        self.result_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.result_label.setMinimumHeight(24)
-        result_layout.addWidget(self.result_label)
-
-        central_layout.addWidget(self.result_card)
-
-        # 4. Rodapé de Ações
-        footer_layout = QHBoxLayout()
-        footer_layout.setContentsMargins(0, 2, 0, 0)
-
-        self.auto_send_check = QCheckBox("Enviar direto (Enter)", self.central_widget)
-        self.auto_send_check.setChecked(config.get("auto_send", True))
-        self.auto_send_check.stateChanged.connect(self._on_auto_send_changed)
-        footer_layout.addWidget(self.auto_send_check)
-
-        footer_layout.addStretch()
-
-        # Botão Copiar
-        self.copy_btn = QPushButton("📋 Copiar", self.central_widget)
-        self.copy_btn.setToolTip("Copiar tradução para a área de transferência")
-        self.copy_btn.clicked.connect(self._copy_result)
-        footer_layout.addWidget(self.copy_btn)
-
-        # Botão Principal Traduzir & Enviar
-        self.send_btn = QPushButton("Traduzir & Enviar ➔", self.central_widget)
-        self.send_btn.setObjectName("PrimaryButton")
-        self.send_btn.setToolTip("Traduz, volta ao Telegram/App e envia (Enter)")
-        self.send_btn.clicked.connect(self.send_translation)
-        footer_layout.addWidget(self.send_btn)
-
-        central_layout.addLayout(footer_layout)
-        main_layout.addWidget(self.central_widget)
-
-    def _set_combo_value(self, combo: QComboBox, code: str):
-        index = combo.findData(code)
-        if index >= 0:
-            combo.setCurrentIndex(index)
+    # ---- tradução ---------------------------------------------------------
+    def _key(self):
+        return (self.input.toPlainText().strip(),
+                self.source_combo.currentData(), self.target_combo.currentData())
 
     def _on_language_changed(self):
-        source_code = self.source_combo.currentData()
-        target_code = self.target_combo.currentData()
-
-        config.set("source_lang", source_code)
-        config.set("target_lang", target_code)
-
-        self._start_translation()
+        config.update({"source_lang": self.source_combo.currentData(),
+                       "target_lang": self.target_combo.currentData()})
+        self._on_text_changed()
 
     def _swap_languages(self):
-        source_code = self.source_combo.currentData()
-        target_code = self.target_combo.currentData()
-
-        # Se origem era 'auto', usa a língua detectada ou inverte
-        if source_code == "auto":
-            new_target = self.last_detected_lang if self.last_detected_lang in SUPPORTED_LANGUAGES else "pt"
-            new_source = target_code
-        else:
-            new_source = target_code
-            new_target = source_code
-
-        self._set_combo_value(self.source_combo, new_source)
-        self._set_combo_value(self.target_combo, new_target)
-        self._start_translation()
-
-    def _on_auto_send_changed(self, state):
-        config.set("auto_send", bool(state))
+        _, source, target = self._key()
+        if source == "auto":
+            detected = self._result.detected if self._result else None
+            source = detected if detected in SUPPORTED_LANGUAGES and detected not in ("auto", target) \
+                else ("pt" if target != "pt" else "en")
+        # Troca os dois de uma vez, para gerar um único pedido.
+        for combo, value in ((self.source_combo, target), (self.target_combo, source)):
+            combo.blockSignals(True)
+            combo.setCurrentIndex(combo.findData(value))
+            combo.blockSignals(False)
+        self._on_language_changed()
 
     def _on_text_changed(self):
-        text = self.input_text.toPlainText().strip()
-        if not text:
-            self.result_label.setText("")
-            self.last_translated_text = ""
-            self.status_label.setText("")
-            self.detected_badge.hide()
+        self._send_when_ready = False
+        self.runner.cancel()
+        self._pending_key = None
+        self._show_retry(False)
+        if not self._key()[0]:
+            self._debounce.stop()
+            self._reset_result()
             return
+        self.send_btn.setEnabled(True)
+        self.copy_btn.setEnabled(False)
+        self._mark_stale(True)
+        self._set_status("")
+        self._fit_window()
+        self._debounce.start()
 
-        self.status_label.setText("Traduzindo...")
-        self.debounce_timer.start()
-
-    def _start_translation(self):
-        text = self.input_text.toPlainText().strip()
-        if not text:
+    def _translate(self):
+        self._debounce.stop()
+        key = self._key()
+        if not key[0] or key == self._pending_key:
             return
+        self._pending_key = key
+        self._show_retry(False)
+        self._set_status("Traduzindo…")
+        self.runner.request(*key)
 
-        source = self.source_combo.currentData()
-        target = self.target_combo.currentData()
+    def _on_translated(self, result: Translation):
+        self._result, self._result_key = result, self._pending_key
+        self._pending_key = None
+        self.bubble.setPlainText(result.text)
+        self._mark_stale(False)
+        self.bubble.show()
+        self.copy_btn.setEnabled(True)
+        note = {"Offline": "Traduzido sem internet", "": ""}.get(result.engine, f"Traduzido por {result.engine}")
+        if self.source_combo.currentData() == "auto" and result.engine not in ("", "Offline"):
+            language = SUPPORTED_LANGUAGES.get(result.detected)
+            if language:
+                note = f"{language} detectado"
+        if result.guessed:
+            # Origem suposta: exige um segundo Enter, depois de a pessoa conferir.
+            self._send_when_ready = False
+            note = f"Sem internet, supondo {SUPPORTED_LANGUAGES.get(result.detected, result.detected)}. Confira."
+        self._set_status(note)
+        self._fit_window()
+        if self._send_when_ready:
+            self._deliver()
 
-        if self.translation_worker and self.translation_worker.isRunning():
-            self.translation_worker.terminate()
+    def _on_failed(self):
+        self._pending_key = None
+        self._send_when_ready = False
+        self._set_status("Não foi possível traduzir. Nada foi enviado.", error=True)
+        self.bubble.hide()
+        self._show_retry(True)
+        self._fit_window()
 
-        self.translation_worker = TranslationWorker(text, source, target)
-        self.translation_worker.finished.connect(self._on_translation_finished)
-        self.translation_worker.error.connect(self._on_translation_error)
-        self.translation_worker.start()
+    def _reset_result(self):
+        self._result = self._result_key = None
+        self.bubble.hide()
+        self.bubble.clear()
+        self.copy_btn.setEnabled(False)
+        self.send_btn.setEnabled(False)
+        self._show_retry(False)
+        self._set_status("")
+        self._fit_window()
 
-    def _on_translation_finished(self, original: str, translated: str, detected_lang: str):
-        current_text = self.input_text.toPlainText().strip()
-        if original != current_text:
+    def _show_retry(self, visible: bool):
+        """No erro, tentar de novo é a única ação: enviar sem ver a tradução seria arriscado."""
+        self.retry_btn.setVisible(visible)
+        self.copy_btn.setVisible(not visible)
+        self.send_btn.setVisible(not visible)
+        self.auto_send.setVisible(not visible)
+
+    def _mark_stale(self, stale: bool):
+        theme.set_property(self.bubble, "stale", stale)
+
+    def _set_status(self, text: str, error: bool = False):
+        self.status.setText(text)
+        theme.set_property(self.status, "error", error)
+
+    # ---- ações ------------------------------------------------------------
+    def _on_auto_send(self, checked: bool):
+        config.set("auto_send", checked)
+        self.send_btn.setText("Enviar" if checked else "Colar")
+
+    def _copy(self):
+        if self._result:
+            TextInjector.set_clipboard_text(self._result.text)
+            self._set_status("Copiado")
+
+    def send(self):
+        """Envia a tradução do texto atual; se ainda não chegou, espera por ela."""
+        key = self._key()
+        if not key[0]:
             return
-
-        self.last_translated_text = translated
-        self.last_detected_lang = detected_lang
-        self.result_label.setText(translated if translated else "(Sem tradução)")
-        self.status_label.setText("Pronto")
-
-        if self.source_combo.currentData() == "auto" and detected_lang:
-            lang_name = SUPPORTED_LANGUAGES.get(detected_lang, detected_lang.upper())
-            self.detected_badge.setText(f"Detectado: {lang_name}")
-            self.detected_badge.show()
+        if self._result and self._result_key == key:
+            self._deliver()
         else:
-            self.detected_badge.hide()
+            self._send_when_ready = True
+            self._translate()
+            self._set_status("Traduzindo… envia em seguida" if self.auto_send.isChecked()
+                             else "Traduzindo… cola em seguida")
 
-    def _on_translation_error(self, original: str, error_msg: str):
-        self.status_label.setText("Erro de conexão")
-        self.result_label.setText("Não foi possível traduzir no momento.")
+    def _deliver(self):
+        self._send_when_ready = False
+        text, hwnd = self._result.text, self.target_hwnd
+        TextInjector.set_clipboard_text(text)
+        focused = TextInjector.focus(hwnd)
+        self.hide_overlay()
+        if focused:
+            TextInjector.paste_into(
+                hwnd, self.auto_send.isChecked(), config.get("paste_delay_ms"),
+                lambda ok: None if ok else self.paste_failed.emit())
+        else:
+            self.paste_failed.emit()
 
-    def _copy_result(self):
-        text = self.last_translated_text or self.input_text.toPlainText().strip()
-        if text:
-            TextInjector.set_clipboard_text(text)
-            self.status_label.setText("Copiado!")
+    # ---- janela -----------------------------------------------------------
+    def show_overlay(self, hwnd: int = 0):
+        self.target_hwnd = hwnd
+        self.input.clear()
+        self._reset_result()
+        self.auto_send.setChecked(config.get("auto_send"))
+        self.present()
 
-    def show_overlay(self, hwnd_target: int = 0):
-        self.target_hwnd = hwnd_target
-        self.input_text.clear()
-        self.result_label.setText("")
-        self.last_translated_text = ""
-        self.status_label.setText("")
-        self.detected_badge.hide()
-
-        # Centraliza na tela ativa
-        screen = QApplication.primaryScreen().geometry()
-        x = (screen.width() - self.width()) // 2
-        y = (screen.height() - self.height()) // 3  # Fica levemente acima do centro, estilo Spotlight
-        self.move(x, y)
-
+    def present(self):
+        """Mostra a barra preservando o texto, no monitor onde está o cursor."""
+        screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+        area = screen.availableGeometry()
+        self.move(area.x() + (area.width() - self.width()) // 2, area.y() + area.height() // 4)
         self.show()
+        self._tracker.start()
+        self._fit_window()
         self.raise_()
         self.activateWindow()
-        self.input_text.setFocus()
+        self.input.setFocus()
+        if self._key()[0] and self._result_key != self._key():
+            self._debounce.start()  # a tradução foi cancelada ao esconder a barra
+
+    def _track_target(self):
+        self.target_hwnd = TextInjector.get_paste_target() or self.target_hwnd
 
     def hide_overlay(self):
+        self._tracker.stop()
+        self._debounce.stop()
+        self._send_when_ready = False
+        self.runner.cancel()
+        self._pending_key = None
         self.hide()
 
-    def send_translation(self):
-        text = self.input_text.toPlainText().strip()
-        if not text:
+    def _fit_window(self):
+        self.layout().activate()
+        self.resize(self.width(), self.sizeHint().height())
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        theme.round_corners(self)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        area = self.screen().availableGeometry()
+        if self.isVisible() and self.geometry().bottom() > area.bottom():
+            self.move(self.x(), max(area.top(), area.bottom() - self.height()))
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
             self.hide_overlay()
-            return
-
-        # Garante tradução se ainda não estiver concluída
-        if not self.last_translated_text:
-            source = self.source_combo.currentData()
-            target = self.target_combo.currentData()
-            try:
-                translated, _ = TranslationWorker.translate_now = (
-                    __import__('src.core.translator', fromlist=['TranslatorService'])
-                    .TranslatorService.translate(text, source, target)
-                )
-                final_text = translated
-            except Exception:
-                final_text = text
         else:
-            final_text = self.last_translated_text
+            super().keyPressEvent(event)
 
-        auto_send = self.auto_send_check.isChecked()
-        delay_ms = config.get("paste_delay_ms", 100)
-        target_hwnd = self.target_hwnd
-
-        # Esconde a janela flutuante
+    def closeEvent(self, event):
+        event.ignore()  # Alt+F4 só esconde; sair é pela bandeja
         self.hide_overlay()
 
-        # Injeta o texto e envia
-        TextInjector.restore_and_paste(
-            hwnd_target=target_hwnd,
-            text=final_text,
-            auto_send=auto_send,
-            delay_ms=delay_ms
-        )
-
-    # Permitir arrastar a janela clicando no cabeçalho
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
-            self.drag_position = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
-            self.is_dragging = True
-            event.accept()
+            self._drag_from: QPoint | None = event.globalPosition().toPoint() - self.pos()
 
     def mouseMoveEvent(self, event):
-        if self.is_dragging and event.buttons() == Qt.MouseButton.LeftButton:
-            self.move(event.globalPosition().toPoint() - self.drag_position)
-            event.accept()
+        if self._drag_from is not None:
+            self.move(event.globalPosition().toPoint() - self._drag_from)
 
-    def mouseReleaseEvent(self, event):
-        self.is_dragging = False
-
-    def contextMenuEvent(self, event):
-        menu = QMenu(self)
-        menu.setStyleSheet("""
-            QMenu {
-                background-color: #161922;
-                color: #e2e8f0;
-                border: 1px solid #2b3040;
-                border-radius: 8px;
-                padding: 4px;
-                font-size: 13px;
-            }
-            QMenu::item {
-                padding: 6px 20px;
-                border-radius: 4px;
-            }
-            QMenu::item:selected {
-                background-color: #3b82f6;
-                color: #ffffff;
-            }
-            QMenu::separator {
-                height: 1px;
-                background-color: #2b3040;
-                margin: 4px 6px;
-            }
-        """)
-
-        cfg_act = menu.addAction("⚙️ Configurações...")
-        cfg_act.triggered.connect(self.open_settings_requested.emit)
-
-        hide_act = menu.addAction("👁️ Ocultar Barra (Esc)")
-        hide_act.triggered.connect(self.hide_overlay)
-
-        menu.addSeparator()
-
-        quit_act = menu.addAction("❌ Encerrar InputTranslator")
-        quit_act.triggered.connect(self.quit_requested.emit)
-
-        menu.exec(event.globalPos())
+    def mouseReleaseEvent(self, _event):
+        self._drag_from = None

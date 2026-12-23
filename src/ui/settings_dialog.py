@@ -1,229 +1,266 @@
-import sys
-import os
-import winreg
-from PyQt6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, 
-    QLineEdit, QCheckBox, QSpinBox, QGroupBox, QMessageBox, QFrame
-)
-from PyQt6.QtCore import Qt, pyqtSignal
+import logging
+import threading
 
-try:
-    from src.config import config
-    from src.ui.theme import THEME_STYLESHEET
-except ImportError:
-    from config import config
-    from ui.theme import THEME_STYLESHEET
+from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtWidgets import (
+    QCheckBox, QDialog, QHBoxLayout, QLabel, QPushButton, QSpinBox, QVBoxLayout,
+)
+
+from src.config import SUPPORTED_LANGUAGES, config
+from src.core import startup
+from src.core.hotkey import HotkeyError, format_hotkey, parse_hotkey
+from src.core.offline import DownloadCancelled, OfflineEngine, OfflineUnavailable
+from src.ui.theme import set_property
+
+log = logging.getLogger(__name__)
+
+_MODIFIER_KEYS = (Qt.Key.Key_Control, Qt.Key.Key_Alt, Qt.Key.Key_Shift, Qt.Key.Key_Meta, Qt.Key.Key_AltGr)
+_QT_KEYS = {
+    Qt.Key.Key_Space: "space", Qt.Key.Key_Insert: "insert", Qt.Key.Key_Delete: "delete",
+    Qt.Key.Key_Home: "home", Qt.Key.Key_End: "end", Qt.Key.Key_PageUp: "page up",
+    Qt.Key.Key_PageDown: "page down", Qt.Key.Key_Up: "up", Qt.Key.Key_Down: "down",
+    Qt.Key.Key_Left: "left", Qt.Key.Key_Right: "right",
+}
+
+
+class HotkeyButton(QPushButton):
+    """Clique e pressione a combinação desejada."""
+    captured = pyqtSignal(str)
+    rejected = pyqtSignal(str)
+
+    def __init__(self, name: str, parent=None):
+        super().__init__(parent)
+        self.setObjectName("Key")
+        self.setCheckable(True)
+        self.setAccessibleName(name)
+        self.setAutoDefault(False)
+        self.toggled.connect(self._refresh)
+        self.value = ""
+
+    def set_value(self, value: str):
+        self.value = value
+        self.setChecked(False)
+        self._refresh()
+
+    def _refresh(self, *_):
+        self.setText("Pressione as teclas…" if self.isChecked() else format_hotkey(self.value))
+
+    def focusOutEvent(self, event):
+        self.setChecked(False)
+        super().focusOutEvent(event)
+
+    def keyPressEvent(self, event):
+        if not self.isChecked():
+            return super().keyPressEvent(event)
+        key = event.key()
+        if key in _MODIFIER_KEYS:
+            return
+        if key == Qt.Key.Key_Escape:
+            return self.setChecked(False)
+        mods, names = event.modifiers(), []
+        for flag, name in ((Qt.KeyboardModifier.ControlModifier, "ctrl"), (Qt.KeyboardModifier.AltModifier, "alt"),
+                           (Qt.KeyboardModifier.ShiftModifier, "shift"), (Qt.KeyboardModifier.MetaModifier, "win")):
+            if mods & flag:
+                names.append(name)
+        vk = event.nativeVirtualKey()
+        if key in _QT_KEYS:
+            names.append(_QT_KEYS[key])
+        elif 0x70 <= vk <= 0x87:
+            names.append(f"f{vk - 0x6F}")
+        elif 0x30 <= vk <= 0x39 or 0x41 <= vk <= 0x5A:
+            names.append(chr(vk).lower())  # pela tecla física: Shift+1 é "1", não "!"
+        else:
+            names.append("?")
+        combo = "+".join(names)
+        try:
+            parse_hotkey(combo)
+        except HotkeyError as e:
+            self.rejected.emit(str(e))
+            return
+        self.set_value(combo)
+        self.captured.emit(combo)
+
 
 class SettingsDialog(QDialog):
-    hotkey_updated = pyqtSignal(str)
-    quit_requested = pyqtSignal()
+    _progress = pyqtSignal(int)
+    _finished = pyqtSignal(str)  # mensagem de erro, ou vazio
 
-    def __init__(self, parent=None):
+    def __init__(self, apply_hotkeys, offline: OfflineEngine, parent=None):
+        """apply_hotkeys(barra, captura) registra os atalhos ou lança HotkeyError."""
         super().__init__(parent)
-        self.setWindowTitle("Configurações - InputTranslator")
-        self.setFixedSize(460, 420)
-        self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
-        self.setStyleSheet(THEME_STYLESHEET + """
-            QDialog {
-                background-color: #13161f;
-                color: #e2e8f0;
-            }
-            QGroupBox {
-                border: 1px solid #282f45;
-                border-radius: 8px;
-                margin-top: 10px;
-                padding-top: 14px;
-                font-weight: 600;
-                color: #94a3b8;
-                font-size: 12px;
-            }
-            QGroupBox::title {
-                subcontrol-origin: margin;
-                subcontrol-position: top left;
-                padding: 0 6px;
-            }
-            QLineEdit, QSpinBox {
-                background-color: #1a1d27;
-                color: #f8fafc;
-                border: 1px solid #2e354a;
-                border-radius: 6px;
-                padding: 5px 8px;
-            }
-        """)
+        self._apply_hotkeys = apply_hotkeys
+        self._offline = offline
+        self._cancel = None
+        self._error = ""
+        self.setWindowTitle("Configurações do InputTranslator")
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint)
+        self.setFixedWidth(460)
+        self._build()
+        self._progress.connect(lambda pct: self.offline_hint.setText(f"Baixando… {pct}%"))
+        self._finished.connect(self._on_download_finished)
 
-        self._init_ui()
-
-    def _init_ui(self):
+    def _build(self):
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 20, 20, 20)
-        layout.setSpacing(14)
+        layout.setContentsMargins(24, 20, 24, 20)
+        layout.setSpacing(8)
 
-        # Cabeçalho
-        title = QLabel("⚙ Configurações do Tradutor", self)
-        title.setStyleSheet("font-size: 16px; font-weight: bold; color: #f1f5f9;")
-        layout.addWidget(title)
+        layout.addWidget(self._label("Atalhos", "Section"))
+        self.hotkey = HotkeyButton("Atalho para escrever e enviar", self)
+        self.capture_hotkey = HotkeyButton("Atalho para traduzir uma área da tela", self)
+        for button in (self.hotkey, self.capture_hotkey):
+            button.setFixedWidth(180)
+            button.captured.connect(lambda _: self._hotkey_message())
+            button.rejected.connect(self._hotkey_message)
+            row = QHBoxLayout()
+            row.addWidget(QLabel(button.accessibleName().removeprefix("Atalho para ").capitalize(), self))
+            row.addStretch()
+            row.addWidget(button)
+            layout.addLayout(row)
+        self.hotkey_hint = self._label("", "Hint")
+        layout.addWidget(self.hotkey_hint)
+        layout.addSpacing(14)
 
-        subtitle = QLabel("Personalize o atalho global e o comportamento de envio.", self)
-        subtitle.setStyleSheet("color: #64748b; font-size: 12px;")
-        layout.addWidget(subtitle)
+        layout.addWidget(self._label("Envio", "Section"))
+        self.auto_send = QCheckBox("Enviar a mensagem logo após colar", self)
+        layout.addWidget(self.auto_send)
+        self.delay = QSpinBox(self)
+        self.delay.setRange(30, 1000)
+        self.delay.setSingleStep(10)
+        self.delay.setSuffix(" ms")
+        self.delay.setFixedWidth(90)
+        self.delay.setAccessibleName("Espera antes de colar")
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Espera antes de colar", self))
+        row.addStretch()
+        row.addWidget(self.delay)
+        layout.addLayout(row)
+        layout.addWidget(self._label("Aumente se o texto não aparecer em programas mais lentos.", "Hint"))
+        layout.addSpacing(14)
 
-        # Grupo 1: Atalho Global
-        hotkey_group = QGroupBox("Atalho Global de Ativação", self)
-        hotkey_layout = QVBoxLayout(hotkey_group)
-        hotkey_layout.setSpacing(8)
+        layout.addWidget(self._label("Tradução sem internet", "Section"))
+        self.offline_hint = self._label("", "Hint")
+        layout.addWidget(self.offline_hint)
+        self.offline_btn = QPushButton(self)
+        self.offline_btn.setAutoDefault(False)
+        self.offline_btn.clicked.connect(self._toggle_download)
+        layout.addWidget(self.offline_btn, alignment=Qt.AlignmentFlag.AlignLeft)
+        layout.addSpacing(14)
 
-        hk_row = QHBoxLayout()
-        hk_label = QLabel("Atalho atual:", hotkey_group)
-        self.hotkey_input = QLineEdit(hotkey_group)
-        self.hotkey_input.setText(config.get("hotkey", "alt+t"))
-        self.hotkey_input.setPlaceholderText("ex: alt+t, ctrl+alt+t, ctrl+shift+t")
-        hk_row.addWidget(hk_label)
-        hk_row.addWidget(self.hotkey_input)
-        hotkey_layout.addLayout(hk_row)
+        layout.addWidget(self._label("Sistema", "Section"))
+        self.startup = QCheckBox("Abrir junto com o Windows", self)
+        layout.addWidget(self.startup)
+        layout.addSpacing(18)
 
-        hk_help = QLabel("Exemplos: alt+t, ctrl+alt+t, ctrl+shift+t, alt+space", hotkey_group)
-        hk_help.setStyleSheet("color: #64748b; font-size: 11px;")
-        hotkey_layout.addWidget(hk_help)
-        layout.addWidget(hotkey_group)
+        cancel = QPushButton("Cancelar", self)
+        cancel.setAutoDefault(False)
+        cancel.clicked.connect(self.reject)
+        save = QPushButton("Salvar", self)
+        save.setObjectName("Primary")
+        save.setDefault(True)
+        save.clicked.connect(self._save)
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        buttons.addWidget(cancel)
+        buttons.addWidget(save)
+        layout.addLayout(buttons)
 
-        # Grupo 2: Comportamento
-        behavior_group = QGroupBox("Comportamento de Envio", self)
-        behavior_layout = QVBoxLayout(behavior_group)
-        behavior_layout.setSpacing(10)
-
-        self.auto_send_check = QCheckBox("Enviar automaticamente após colar (simula Enter)", behavior_group)
-        self.auto_send_check.setChecked(config.get("auto_send", True))
-        behavior_layout.addWidget(self.auto_send_check)
-
-        delay_row = QHBoxLayout()
-        delay_label = QLabel("Atraso antes de colar (ms):", behavior_group)
-        self.delay_spin = QSpinBox(behavior_group)
-        self.delay_spin.setRange(30, 1000)
-        self.delay_spin.setSingleStep(10)
-        self.delay_spin.setValue(config.get("paste_delay_ms", 100))
-        delay_row.addWidget(delay_label)
-        delay_row.addWidget(self.delay_spin)
-        delay_row.addStretch()
-        behavior_layout.addLayout(delay_row)
-
-        self.startup_check = QCheckBox("Iniciar junto com o Windows", behavior_group)
-        self.startup_check.setChecked(self._is_startup_enabled())
-        behavior_layout.addWidget(self.startup_check)
-
-        layout.addWidget(behavior_group)
-
-        layout.addStretch()
-
-        # Botões de Ação
-        buttons_layout = QHBoxLayout()
-
-        quit_btn = QPushButton("❌ Encerrar App", self)
-        quit_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #2a151b;
-                color: #f87171;
-                border: 1px solid #4c1d28;
-                border-radius: 8px;
-                padding: 6px 12px;
-                font-size: 12px;
-                font-weight: 500;
-            }
-            QPushButton:hover {
-                background-color: #3b1d25;
-                color: #fca5a5;
-                border-color: #ef4444;
-            }
-        """)
-        quit_btn.setToolTip("Finaliza completamente o processo do InputTranslator")
-        quit_btn.clicked.connect(self._confirm_quit)
-        buttons_layout.addWidget(quit_btn)
-
-        buttons_layout.addStretch()
-
-        cancel_btn = QPushButton("Cancelar", self)
-        cancel_btn.clicked.connect(self.reject)
-        buttons_layout.addWidget(cancel_btn)
-
-        save_btn = QPushButton("Salvar Alterações", self)
-        save_btn.setObjectName("PrimaryButton")
-        save_btn.clicked.connect(self._save_settings)
-        buttons_layout.addWidget(save_btn)
-
-        layout.addLayout(buttons_layout)
-
-    def _confirm_quit(self):
-        reply = QMessageBox.question(
-            self,
-            "Encerrar Aplicativo",
-            "Deseja realmente finalizar o processo do InputTranslator?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-        )
-        if reply == QMessageBox.StandardButton.Yes:
-            self.quit_requested.emit()
+    def _label(self, text, name):
+        label = QLabel(text, self)
+        label.setObjectName(name)
+        label.setWordWrap(True)
+        return label
 
     def showEvent(self, event):
         super().showEvent(event)
-        self.hotkey_input.setText(config.get("hotkey", "alt+t"))
-        self.auto_send_check.setChecked(config.get("auto_send", True))
-        self.delay_spin.setValue(config.get("paste_delay_ms", 100))
-        self.startup_check.setChecked(self._is_startup_enabled())
+        self.hotkey.set_value(config.get("hotkey"))
+        self.capture_hotkey.set_value(config.get("capture_hotkey"))
+        self._hotkey_message()
+        self.auto_send.setChecked(config.get("auto_send"))
+        self.delay.setValue(config.get("paste_delay_ms"))
+        self.startup.setChecked(startup.is_enabled())
+        if not self._cancel:
+            self._refresh_offline()
 
-    def _is_startup_enabled(self) -> bool:
+    def _hotkey_message(self, error: str = ""):
+        self._set_hint(self.hotkey_hint, error or "Clique em um atalho e pressione a nova combinação.", bool(error))
+
+    @staticmethod
+    def _set_hint(label, text: str, error: bool = False):
+        label.setText(text)
+        set_property(label, "error", error)
+
+    # ---- pacote offline ---------------------------------------------------
+    def _pair(self):
+        source, target = config.get("source_lang"), config.get("target_lang")
+        if source == "auto":
+            source = "pt" if target != "pt" else "en"
+        return source, target
+
+    def _missing(self):
+        """Pares que faltam nos dois sentidos, para o botão de inverter também funcionar."""
+        a, b = self._pair()
+        return set(self._offline.missing(a, b)) | set(self._offline.missing(b, a))
+
+    def _refresh_offline(self):
+        a, b = (SUPPORTED_LANGUAGES[c] for c in self._pair())
+        pair = self._pair()
+        if not (self._offline.is_supported(*pair) and self._offline.is_supported(*pair[::-1])):
+            self.offline_btn.hide()
+            self._set_hint(self.offline_hint, f"Ainda não há pacote para {a} e {b}.")
+            return
+        missing = self._missing()
+        self.offline_btn.setVisible(bool(missing))
+        self.offline_btn.setText(f"Baixar pacote ({len(missing) * 65} MB)")
+        self._set_hint(
+            self.offline_hint,
+            f"{a} e {b}: usado quando os serviços online falham." if missing
+            else f"{a} e {b}: instalado. Entra em ação quando os serviços online falham.")
+
+    def _toggle_download(self):
+        if self._cancel:
+            self._cancel.set()
+            return
+        self._cancel = threading.Event()
+        self.offline_btn.setText("Cancelar download")
+        self._set_hint(self.offline_hint, "Baixando…")
+        threading.Thread(target=self._download, args=(self._pair(), self._cancel), daemon=True,
+                         name="download").start()
+
+    def _download(self, pair, cancel):
+        error = ""
         try:
-            key = winreg.OpenKey(
-                winreg.HKEY_CURRENT_USER,
-                r"Software\Microsoft\Windows\CurrentVersion\Run",
-                0,
-                winreg.KEY_READ
-            )
-            _, _ = winreg.QueryValueEx(key, "InputTranslator")
-            winreg.CloseKey(key)
-            return True
+            a, b = pair
+            self._offline.install(a, b, lambda p: self._progress.emit(p // 2), cancel.is_set)
+            self._offline.install(b, a, lambda p: self._progress.emit(50 + p // 2), cancel.is_set)
+        except DownloadCancelled:
+            pass
+        except OfflineUnavailable as e:
+            error = str(e)
         except Exception:
-            return False
+            log.exception("Falha ao baixar o pacote offline")
+            error = "O download falhou. Verifique a internet e tente de novo."
+        self._finished.emit(error)
 
-    def _set_startup_enabled(self, enable: bool):
+    def _on_download_finished(self, error: str):
+        self._cancel = None
+        self._refresh_offline()
+        if error:
+            self._set_hint(self.offline_hint, error, error=True)
+
+    # ---- salvar -----------------------------------------------------------
+    def _save(self):
         try:
-            key = winreg.OpenKey(
-                winreg.HKEY_CURRENT_USER,
-                r"Software\Microsoft\Windows\CurrentVersion\Run",
-                0,
-                winreg.KEY_SET_VALUE
-            )
-            if enable:
-                # Se for executável compilado ou script python
-                if getattr(sys, 'frozen', False):
-                    exe_path = f'"{sys.executable}"'
-                else:
-                    python_exe = sys.executable
-                    script_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "main.py"))
-                    # Executar com pythonw para não abrir console
-                    pythonw = python_exe.replace("python.exe", "pythonw.exe")
-                    exe_path = f'"{pythonw}" "{script_path}"'
-                
-                winreg.SetValueEx(key, "InputTranslator", 0, winreg.REG_SZ, exe_path)
-            else:
-                try:
-                    winreg.DeleteValue(key, "InputTranslator")
-                except FileNotFoundError:
-                    pass
-            winreg.CloseKey(key)
-        except Exception as e:
-            print(f"Erro ao configurar inicializacao com Windows: {e}")
-
-    def _save_settings(self):
-        new_hotkey = self.hotkey_input.text().strip().lower()
-        old_hotkey = config.get("hotkey", "alt+t")
-
-        config.set("hotkey", new_hotkey)
-        config.set("auto_send", self.auto_send_check.isChecked())
-        config.set("paste_delay_ms", self.delay_spin.value())
-
-        should_startup = self.startup_check.isChecked()
-        self._set_startup_enabled(should_startup)
-        config.set("start_with_windows", should_startup)
-
-        if new_hotkey != old_hotkey:
-            self.hotkey_updated.emit(new_hotkey)
-
+            self._apply_hotkeys(self.hotkey.value, self.capture_hotkey.value)
+        except HotkeyError as e:
+            self._hotkey_message(str(e))
+            return
+        if self.startup.isChecked() != startup.is_enabled():
+            startup.set_enabled(self.startup.isChecked())
+        config.update({
+            "hotkey": self.hotkey.value,
+            "capture_hotkey": self.capture_hotkey.value,
+            "auto_send": self.auto_send.isChecked(),
+            "paste_delay_ms": self.delay.value(),
+            "start_with_windows": startup.is_enabled(),
+        })
         self.accept()

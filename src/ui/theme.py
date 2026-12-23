@@ -1,191 +1,115 @@
-THEME_STYLESHEET = """
-/* Janela Principal e Containers */
-QWidget#CentralWidget {
-    background-color: #13161f;
-    border: 1px solid #2a2f42;
-    border-radius: 14px;
-}
+"""Identidade visual: grafite-petróleo discreto e um único elemento forte, o balão
+amarelo com a mensagem que será enviada."""
+import ctypes
 
-QFrame#HeaderBar {
-    background-color: transparent;
-    border: none;
-    padding-bottom: 4px;
-}
+BASE = "#1f2a30"
+FIELD = "#283640"
+LINE = "#3d4f5a"
+TEXT = "#f1f5f4"
+MUTED = "#a9bac2"
+BUBBLE = "#f4c84a"
+BUBBLE_INK = "#2a2106"
+DANGER = "#ff9d8a"
 
-QFrame#ResultCard {
-    background-color: #1a1e2b;
-    border: 1px solid #282f45;
-    border-radius: 10px;
-    padding: 8px 12px;
-}
+# Códigos comuns ao Segoe Fluent Icons (Windows 11) e ao MDL2 (Windows 10).
+ICON_SWAP, ICON_SETTINGS, ICON_CLOSE, ICON_CAPTURE = "\ue8ab", "\ue713", "\ue8bb", "\ue7a8"
+ICON_QSS = 'font-family: "Segoe Fluent Icons", "Segoe MDL2 Assets"; font-size: 14px;'
 
-/* Comboboxes de Idioma */
-QComboBox {
-    background-color: #1c202c;
-    color: #e2e8f0;
-    border: 1px solid #2e354a;
-    border-radius: 8px;
-    padding: 5px 12px 5px 10px;
-    font-size: 13px;
-    font-weight: 500;
-}
 
-QComboBox:hover {
-    border-color: #3b82f6;
-    background-color: #222838;
-}
+def set_property(widget, name: str, value):
+    """Muda uma propriedade usada no QSS e reaplica o estilo."""
+    if widget.property(name) != value:
+        widget.setProperty(name, value)
+        widget.style().unpolish(widget)
+        widget.style().polish(widget)
 
-QComboBox::drop-down {
-    border: none;
-    width: 20px;
-}
 
-QComboBox::down-arrow {
-    image: none;
-    border-left: 4px solid transparent;
-    border-right: 4px solid transparent;
-    border-top: 5px solid #94a3b8;
-    margin-right: 6px;
-}
+def round_corners(widget):
+    """Cantos e sombra nativos do Windows 11; no 10, a chamada é ignorada."""
+    preference = ctypes.c_int(2)
+    try:
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+            ctypes.c_void_p(int(widget.winId())), 33, ctypes.byref(preference), 4)
+    except OSError:
+        pass
 
-QComboBox QAbstractItemView {
-    background-color: #171a24;
-    color: #e2e8f0;
-    border: 1px solid #2d3447;
-    border-radius: 8px;
-    selection-background-color: #2b3652;
-    selection-color: #ffffff;
-    padding: 4px;
-    outline: none;
-}
 
-/* Botões */
-QPushButton {
-    background-color: #202534;
-    color: #cbd5e1;
-    border: 1px solid #2d3448;
-    border-radius: 8px;
-    padding: 6px 12px;
-    font-size: 13px;
-    font-weight: 500;
-}
+STYLESHEET = f"""
+QWidget {{ font-family: "Segoe UI Variable Text", "Segoe UI"; font-size: 13px; color: {TEXT}; }}
+QWidget#Overlay, QDialog, QMessageBox {{ background: {BASE}; }}
+QWidget#Overlay {{ border: 1px solid {LINE}; }}
+QLabel {{ background: transparent; }}
+QLabel#Heading {{ font-size: 20px; font-weight: 600; }}
+QLabel#Section {{ font-size: 14px; font-weight: 600; }}
+QLabel#Hint, QLabel#Status {{ color: {MUTED}; font-size: 12px; }}
+QLabel#Status[error="true"], QLabel#Hint[error="true"] {{ color: {DANGER}; }}
 
-QPushButton:hover {
-    background-color: #293043;
-    color: #f8fafc;
-    border-color: #3d4763;
-}
+QComboBox {{
+    background: transparent; border: 1px solid transparent; border-radius: 6px;
+    padding: 5px 8px; font-size: 14px; font-weight: 600;
+}}
+QComboBox:hover {{ background: {FIELD}; }}
+QComboBox:focus {{ border-color: {BUBBLE}; }}
+QComboBox::drop-down {{ border: none; width: 24px; }}
+QComboBox::down-arrow {{ image: url(@ASSETS@/chevron.svg); width: 12px; height: 12px; }}
+QComboBox QAbstractItemView {{
+    background: {FIELD}; border: 1px solid {LINE}; padding: 4px; outline: none;
+    selection-background-color: {LINE}; selection-color: {TEXT};
+}}
 
-QPushButton:pressed {
-    background-color: #1c202d;
-}
+QTextEdit#Input {{
+    background: transparent; border: none; font-size: 18px;
+    selection-background-color: {BUBBLE}; selection-color: {BUBBLE_INK};
+}}
+QTextEdit#Bubble {{
+    background: {BUBBLE}; color: {BUBBLE_INK}; border: none;
+    border-radius: 14px; border-bottom-right-radius: 3px;
+    padding: 8px 12px; font-size: 17px;
+    selection-background-color: {BUBBLE_INK}; selection-color: {BUBBLE};
+}}
+QTextEdit#Original {{ background: transparent; border: none; color: {MUTED}; font-size: 13px; }}
+QTextEdit#Bubble[stale="true"] {{ background: #b49b52; }}
 
-QPushButton#SwapButton {
-    background-color: #1c202c;
-    border: 1px solid #2e354a;
-    border-radius: 8px;
-    padding: 5px 8px;
-    font-size: 15px;
-    font-weight: bold;
-    color: #94a3b8;
-}
+QPushButton {{
+    background: {FIELD}; border: 1px solid {LINE}; border-radius: 6px; padding: 7px 14px;
+}}
+QPushButton:hover {{ background: {LINE}; }}
+QPushButton:focus {{ border-color: {BUBBLE}; }}
+QPushButton:disabled {{ color: #71838c; border-color: {FIELD}; }}
+QPushButton#Primary {{ background: {TEXT}; color: {BASE}; border-color: {TEXT}; font-weight: 600; }}
+QPushButton#Primary:hover {{ background: #ffffff; }}
+QPushButton#Primary:focus {{
+    border: 2px solid {BUBBLE}; background: {FIELD}; color: {TEXT}; padding: 6px 13px;
+}}
+QPushButton#Primary:disabled {{ background: {FIELD}; color: #71838c; border-color: {FIELD}; }}
+QPushButton#Icon {{ background: transparent; border-color: transparent; padding: 0; color: {MUTED}; }}
+QPushButton#Icon:hover {{ background: {FIELD}; color: {TEXT}; }}
+QPushButton#Icon:focus {{ border-color: {BUBBLE}; }}
+QPushButton#Key {{ font-size: 15px; font-weight: 600; padding: 9px 14px; }}
+QPushButton#Key:checked {{ background: {BUBBLE}; color: {BUBBLE_INK}; border-color: {BUBBLE}; }}
 
-QPushButton#SwapButton:hover {
-    color: #60a5fa;
-    border-color: #3b82f6;
-    background-color: #23293a;
-}
+QCheckBox {{
+    spacing: 8px; background: transparent; border: 1px solid transparent; border-radius: 4px; padding: 3px;
+}}
+QCheckBox::indicator {{ width: 16px; height: 16px; border-radius: 4px; border: 1px solid {MUTED}; }}
+QCheckBox::indicator:checked {{ background: {MUTED}; border: 1px solid {MUTED}; image: url(@ASSETS@/check.svg); }}
+QCheckBox:focus {{ border-color: {BUBBLE}; }}
+QSpinBox {{ background: {FIELD}; border: 1px solid {LINE}; border-radius: 6px; padding: 6px 8px; }}
+QSpinBox:focus {{ border-color: {BUBBLE}; }}
+QSpinBox::up-button, QSpinBox::down-button {{ width: 0; border: none; }}
 
-QPushButton#PrimaryButton {
-    background-color: #3b82f6;
-    color: #ffffff;
-    border: none;
-    border-radius: 8px;
-    padding: 7px 16px;
-    font-size: 13px;
-    font-weight: 600;
-}
-
-QPushButton#PrimaryButton:hover {
-    background-color: #2563eb;
-}
-
-QPushButton#PrimaryButton:pressed {
-    background-color: #1d4ed8;
-}
-
-QPushButton#GhostButton {
-    background-color: transparent;
-    border: none;
-    color: #94a3b8;
-    padding: 4px 8px;
-    font-size: 13px;
-}
-
-QPushButton#GhostButton:hover {
-    color: #f1f5f9;
-}
-
-/* Campo de Entrada de Texto */
-QTextEdit#InputText {
-    background-color: #1a1d27;
-    color: #f8fafc;
-    border: 1px solid #2e354a;
-    border-radius: 10px;
-    padding: 10px 12px;
-    font-size: 14px;
-    line-height: 1.4;
-    selection-background-color: #3b82f6;
-}
-
-QTextEdit#InputText:focus {
-    border: 1px solid #3b82f6;
-}
-
-/* Área de Resultado */
-QLabel#ResultLabel {
-    color: #93c5fd;
-    font-size: 14px;
-    line-height: 1.4;
-    font-weight: 500;
-    selection-background-color: #2563eb;
-}
-
-QLabel#StatusLabel {
-    color: #64748b;
-    font-size: 11px;
-}
-
-QLabel#DetectedBadge {
-    color: #38bdf8;
-    background-color: #0c4a6e;
-    border-radius: 4px;
-    padding: 2px 6px;
-    font-size: 11px;
-    font-weight: 600;
-}
-
-/* Checkbox */
-QCheckBox {
-    color: #94a3b8;
-    font-size: 12px;
-    spacing: 6px;
-}
-
-QCheckBox:hover {
-    color: #cbd5e1;
-}
-
-QCheckBox::indicator {
-    width: 16px;
-    height: 16px;
-    border-radius: 4px;
-    border: 1px solid #333c52;
-    background-color: #181b24;
-}
-
-QCheckBox::indicator:checked {
-    background-color: #3b82f6;
-    border-color: #3b82f6;
-}
+QMenu {{ background: {FIELD}; border: 1px solid {LINE}; padding: 5px; }}
+QMenu::item {{ padding: 7px 26px 7px 26px; border-radius: 4px; }}
+QMenu::item:selected {{ background: {LINE}; }}
+QMenu::separator {{ height: 1px; background: {LINE}; margin: 5px 8px; }}
+QScrollBar:vertical {{ background: transparent; width: 8px; }}
+QScrollBar::handle:vertical {{ background: {LINE}; border-radius: 4px; min-height: 24px; }}
+QScrollBar::add-line, QScrollBar::sub-line, QScrollBar::add-page, QScrollBar::sub-page {{
+    background: none; border: none; height: 0;
+}}
+QToolTip {{ background: {FIELD}; color: {TEXT}; border: 1px solid {LINE}; padding: 4px; }}
 """
+
+
+def stylesheet(assets_dir: str) -> str:
+    return STYLESHEET.replace("@ASSETS@", assets_dir.replace("\\", "/"))

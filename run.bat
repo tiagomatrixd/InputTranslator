@@ -1,10 +1,13 @@
 @echo off
 cd /d "%~dp0"
-
+set "PY=python"
+set "PYW=pythonw"
+if exist ".venv\Scripts\python.exe" (
+    set "PY=.venv\Scripts\python.exe"
+    set "PYW=.venv\Scripts\pythonw.exe"
+)
 if "%1"=="--debug" (
-    echo Iniciando InputTranslator em modo depuracao (console ativo)...
-    python src\main.py
+    "%PY%" main.py
 ) else (
-    echo Iniciando InputTranslator em segundo plano...
-    start "" pythonw src\main.py
+    start "" "%PYW%" main.py
 )
