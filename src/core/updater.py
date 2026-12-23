@@ -132,6 +132,11 @@ def install(path: Path, sha256: str):
     # poderia ser redirecionada para outro instalador.
     real = win32file.GetFinalPathNameByHandle(_locked, 0)
     real = "\\\\" + real[8:] if real.startswith("\\\\?\\UNC\\") else real.removeprefix("\\\\?\\")
+    if os.path.abspath(real) != real:
+        # Nomes como "pasta." mudam sem o prefixo "\\?\" e levariam a outro arquivo.
+        _locked.Close()
+        log.error("Caminho ambíguo para o instalador; recusado")
+        raise UpdateError("Não foi possível abrir o instalador com segurança. Nada foi instalado.")
     log.info("Abrindo o instalador da atualização")
     os.startfile(real, arguments="/SILENT /SUPPRESSMSGBOXES /NORESTART")
 

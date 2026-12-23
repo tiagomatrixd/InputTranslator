@@ -1,6 +1,8 @@
 import _winapi
 import hashlib
+import os
 import re
+import shutil
 from pathlib import Path
 
 import pytest
@@ -155,3 +157,20 @@ def test_redirected_folder_cannot_swap_installer(monkeypatch, tmp_path):
     updater.install(link / updater.ASSET, RELEASE.sha256)
     assert opened == [DATA]
     updater._locked.Close()
+
+
+def test_ambiguous_folder_name_is_refused(monkeypatch, tmp_path):
+    dotted, fake = "\\\\?\\" + str(tmp_path / "real") + ".", tmp_path / "real"
+    os.mkdir(dotted)
+    fake.mkdir()
+    try:
+        with open(dotted + "\\" + updater.ASSET, "wb") as f:
+            f.write(DATA)
+        (fake / updater.ASSET).write_bytes(b"falso")
+        opened = []
+        monkeypatch.setattr(updater.os, "startfile", lambda p, arguments: opened.append(p))
+        with pytest.raises(UpdateError):
+            updater.install(Path(dotted + "\\" + updater.ASSET), RELEASE.sha256)
+        assert opened == []
+    finally:
+        shutil.rmtree(dotted)
