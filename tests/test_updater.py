@@ -83,7 +83,7 @@ def test_download_can_be_cancelled(monkeypatch, tmp_path):
 def dialog(app, monkeypatch):
     opened = []
     monkeypatch.setattr(updater, "can_install", lambda: True)
-    monkeypatch.setattr(updater, "install", opened.append)
+    monkeypatch.setattr(updater, "install", lambda path, sha256: opened.append(path))
     d = UpdateDialog(Updater())
     d.offer(RELEASE)
     yield d, opened
@@ -112,3 +112,24 @@ def test_cancelled_dialog_never_installs(dialog, wait_for):
     d.reject()
     d._updater.ready.emit(Path("x"))
     assert opened == []
+
+
+def test_installer_is_rechecked_and_locked_before_opening(monkeypatch, tmp_path):
+    path, opened = tmp_path / updater.ASSET, []
+
+    def launch(p, arguments):
+        with pytest.raises(PermissionError):
+            path.write_bytes(b"trocado")
+        with pytest.raises(PermissionError):
+            path.unlink()
+        opened.append(p)
+
+    monkeypatch.setattr(updater.os, "startfile", launch)
+    path.write_bytes(b"trocado")
+    with pytest.raises(UpdateError):
+        updater.install(path, RELEASE.sha256)
+    assert opened == []
+    path.write_bytes(DATA)
+    updater.install(path, RELEASE.sha256)
+    assert opened == [path]
+    updater._locked.Close()

@@ -1,5 +1,6 @@
 import logging
 
+import pywintypes
 from PyQt6.QtCore import Qt, QUrl
 from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
@@ -93,8 +94,11 @@ class UpdateDialog(QDialog):
             return
         self._say("Abrindo o instalador…")
         try:
-            updater.install(path)
-        except OSError:
+            updater.install(path, self._release.sha256)
+        except updater.UpdateError as e:
+            self._failed(str(e))
+            return
+        except (OSError, pywintypes.error):
             log.exception("Não foi possível abrir o instalador")
             self._failed("Não foi possível abrir o instalador.")
             return

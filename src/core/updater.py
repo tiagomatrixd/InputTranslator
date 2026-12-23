@@ -5,11 +5,14 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 import threading
 from dataclasses import dataclass
 from pathlib import Path
 
 import requests
+import win32con
+import win32file
 from PyQt6.QtCore import QObject, pyqtSignal
 
 from src.config import LOCAL_DIR
@@ -74,10 +77,11 @@ def download(release: Release, progress=lambda pct: None, cancelled=lambda: Fals
     folder.mkdir(parents=True, exist_ok=True)
     if shutil.disk_usage(folder).free < release.size * 6:  # instalador + arquivos instalados
         raise UpdateError(f"Pouco espaço em disco. Libere {release.size * 6 // 1_000_000} MB e tente de novo.")
-    partial, final = folder / "download.tmp", folder / ASSET
+    path = Path(tempfile.mkdtemp(dir=folder)) / ASSET
+    verified = False
     try:
         done, digest = 0, hashlib.sha256()
-        with requests.get(release.url, stream=True, timeout=(5, 30)) as r, open(partial, "wb") as f:
+        with requests.get(release.url, stream=True, timeout=(5, 30)) as r, open(path, "wb") as f:
             r.raise_for_status()
             for chunk in r.iter_content(256 * 1024):
                 if cancelled():
@@ -91,19 +95,39 @@ def download(release: Release, progress=lambda pct: None, cancelled=lambda: Fals
         if done != release.size or digest.hexdigest() != release.sha256:
             log.error("Instalador da versão %s recusado: conteúdo diferente do esperado", release.version)
             raise UpdateError("O arquivo baixado não passou na verificação. Nada foi instalado.")
-        os.replace(partial, final)
-        return final
+        verified = True
+        return path
     finally:
-        partial.unlink(missing_ok=True)
+        if not verified:
+            shutil.rmtree(path.parent, ignore_errors=True)
 
 
 def can_install() -> bool:
     return bool(getattr(sys, "frozen", False))
 
 
-def install(path: Path):
+_locked = None  # mantém o instalador bloqueado enquanto o app estiver aberto
+
+
+def _lock_and_verify(path: Path, sha256: str):
+    """Impede que outro programa altere ou troque o arquivo e só então o confere."""
+    handle = win32file.CreateFile(str(path), win32con.GENERIC_READ, win32con.FILE_SHARE_READ, None,
+                                  win32con.OPEN_EXISTING, 0, None)
+    digest = hashlib.sha256()
+    while chunk := win32file.ReadFile(handle, 1024 * 1024)[1]:
+        digest.update(chunk)
+    if digest.hexdigest() != sha256:
+        handle.Close()
+        log.error("O instalador mudou depois do download; recusado")
+        raise UpdateError("O instalador foi alterado depois do download. Nada foi instalado.")
+    return handle
+
+
+def install(path: Path, sha256: str):
     """Abre o instalador. É ele quem fecha o app, já com a permissão concedida:
     se ela for negada, a versão atual continua aberta."""
+    global _locked
+    _locked = _lock_and_verify(path, sha256)
     log.info("Abrindo o instalador da atualização")
     os.startfile(path, arguments="/SILENT /SUPPRESSMSGBOXES /NORESTART")
 
